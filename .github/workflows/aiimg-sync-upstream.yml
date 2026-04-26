@@ -1,0 +1,67 @@
+name: AIImg · Sync upstream + rebase patches
+
+# Tracks basketikun/chatgpt2api main and keeps our `aiimg-patches` branch
+# rebased on top. Daily cron + manual trigger. On rebase conflict the run
+# fails loudly so a human can resolve — that's the "we never silently lose
+# upstream changes" guarantee.
+
+on:
+  schedule:
+    - cron: "0 18 * * *"   # 18:00 UTC = 02:00 Asia/Shanghai (off-peak)
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout main with full history
+        uses: actions/checkout@v4
+        with:
+          ref: main
+          fetch-depth: 0
+          # Default GITHUB_TOKEN can push to the same repo, including protected
+          # branches not in any ruleset. Using PAT here only if branch
+          # protection blocks the auto-token; otherwise leave commented.
+          # token: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Configure git identity
+        run: |
+          git config user.name "aiimg-sync-bot"
+          git config user.email "aiimg-sync-bot@users.noreply.github.com"
+
+      - name: Add upstream and fetch
+        run: |
+          git remote add upstream https://github.com/basketikun/chatgpt2api.git
+          git fetch upstream main
+
+      - name: Fast-forward main to upstream/main
+        run: |
+          git checkout main
+          # Fast-forward only — we never want a merge commit on main, and a
+          # divergence here means someone manually modified our main (which
+          # they shouldn't). Failing loudly is correct.
+          git merge --ff-only upstream/main
+          git push origin main
+
+      - name: Rebase aiimg-patches onto main
+        id: rebase
+        run: |
+          git fetch origin aiimg-patches
+          git checkout aiimg-patches
+          if git rebase main; then
+            echo "rebased=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "::error::Rebase conflict — aiimg-patches needs manual resolution. Aborting."
+            git rebase --abort || true
+            exit 1
+          fi
+
+      - name: Push rebased aiimg-patches
+        if: steps.rebase.outputs.rebased == 'true'
+        run: |
+          # --force-with-lease is the safe force: refuses to push if the
+          # remote moved while we were rebasing locally.
+          git push --force-with-lease origin aiimg-patches

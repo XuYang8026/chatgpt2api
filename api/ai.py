@@ -19,6 +19,31 @@ class ImageGenerationRequest(BaseModel):
     response_format: str = "b64_json"
     history_disabled: bool = True
     stream: bool | None = None
+    # AIImg-patch: accepted for API parity with OpenAI gpt-image-2's
+    # `quality`. Translated to a Chinese prompt hint (see _apply_quality_hint)
+    # because ChatGPT web has no real quality knob — same trick chatgpt2api
+    # already uses for `size` (see openai_backend_api.py:300).
+    quality: str | None = None
+
+
+# AIImg-patch: prompt suffixes mirroring the size-hint pattern in
+# openai_backend_api.py. Empty / unknown / "auto" / "medium" → no hint
+# (let the model do its default). Keep the text short — it joins onto an
+# already long user prompt.
+_AIIMG_QUALITY_HINTS: dict[str, str] = {
+    "low": "请尽量快地输出，构图清晰即可，允许细节较少。",
+    "high": "请输出高品质成片，注重细节、纹理、光影与构图层次。",
+}
+
+
+def _apply_quality_hint(prompt: str, quality: str | None) -> str:
+    """AIImg-patch: append the quality hint to prompt if a known level is set."""
+    if not quality:
+        return prompt
+    hint = _AIIMG_QUALITY_HINTS.get(str(quality).strip().lower())
+    if not hint:
+        return prompt
+    return f"{prompt.strip()}\n\n{hint}"
 
 
 class ChatCompletionRequest(BaseModel):
@@ -59,6 +84,8 @@ def create_router(chatgpt_service: ChatGPTService) -> APIRouter:
     ):
         require_identity(authorization)
         base_url = resolve_image_base_url(request)
+        # AIImg-patch: apply quality hint at entry; downstream services stay untouched.
+        prompt_with_quality = _apply_quality_hint(body.prompt, body.quality)
         if body.stream:
             try:
                 await run_in_threadpool(account_service.get_available_access_token)
@@ -67,14 +94,14 @@ def create_router(chatgpt_service: ChatGPTService) -> APIRouter:
             return StreamingResponse(
                 sse_json_stream(
                     chatgpt_service.stream_image_generation(
-                        body.prompt, body.model, body.n, body.size, body.response_format, base_url
+                        prompt_with_quality, body.model, body.n, body.size, body.response_format, base_url
                     )
                 ),
                 media_type="text/event-stream",
             )
         try:
             return await run_in_threadpool(
-                chatgpt_service.generate_with_pool, body.prompt, body.model, body.n, body.size, body.response_format, base_url
+                chatgpt_service.generate_with_pool, prompt_with_quality, body.model, body.n, body.size, body.response_format, base_url
             )
         except ImageGenerationError as exc:
             raise_image_quota_error(exc)
@@ -91,6 +118,8 @@ def create_router(chatgpt_service: ChatGPTService) -> APIRouter:
             size: str | None = Form(default=None),
             response_format: str = Form(default="b64_json"),
             stream: bool | None = Form(default=None),
+            # AIImg-patch: accept `quality` for API parity with OpenAI gpt-image-2.
+            quality: str | None = Form(default=None),
     ):
         require_identity(authorization)
         if n < 1 or n > 4:
@@ -105,16 +134,18 @@ def create_router(chatgpt_service: ChatGPTService) -> APIRouter:
             if not image_data:
                 raise HTTPException(status_code=400, detail={"error": "image file is empty"})
             images.append((image_data, upload.filename or "image.png", upload.content_type or "image/png"))
+        # AIImg-patch: same hint translation as the generate endpoint.
+        prompt_with_quality = _apply_quality_hint(prompt, quality)
         if stream:
             if not account_service.has_available_account():
                 raise_image_quota_error(RuntimeError("no available image quota"))
             return StreamingResponse(
-                sse_json_stream(chatgpt_service.stream_image_edit(prompt, images, model, n, size, response_format, base_url)),
+                sse_json_stream(chatgpt_service.stream_image_edit(prompt_with_quality, images, model, n, size, response_format, base_url)),
                 media_type="text/event-stream",
             )
         try:
             return await run_in_threadpool(
-                chatgpt_service.edit_with_pool, prompt, images, model, n, size, response_format, base_url
+                chatgpt_service.edit_with_pool, prompt_with_quality, images, model, n, size, response_format, base_url
             )
         except ImageGenerationError as exc:
             raise_image_quota_error(exc)
