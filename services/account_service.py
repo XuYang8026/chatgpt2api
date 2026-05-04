@@ -7,7 +7,7 @@ import json
 from pathlib import Path
 from threading import Lock
 from typing import Any
-from datetime import datetime
+from datetime import datetime, timezone
 
 from curl_cffi.requests import Session
 
@@ -66,6 +66,33 @@ class AccountService:
         if bool(account.get("image_quota_unknown")):
             return True
         return int(account.get("quota") or 0) > 0
+
+    @staticmethod
+    def _parse_restore_at(value: Any) -> datetime | None:
+        text = str(value or "").strip()
+        if not text:
+            return None
+        try:
+            restore_at = datetime.fromisoformat(text)
+        except ValueError:
+            return None
+        if restore_at.tzinfo is None:
+            return restore_at.replace(tzinfo=timezone.utc)
+        return restore_at.astimezone(timezone.utc)
+
+    @classmethod
+    def _should_refresh_due_account(cls, account: dict, now: datetime | None = None) -> bool:
+        if not isinstance(account, dict):
+            return False
+        status = str(account.get("status") or "").strip()
+        if status not in {"限流", "异常"}:
+            return False
+        restore_at = cls._parse_restore_at(account.get("restore_at"))
+        if restore_at is None:
+            return False
+        if now is None:
+            now = datetime.now(timezone.utc)
+        return restore_at <= now
 
     def _decode_access_token_payload(self, access_token: str) -> dict[str, Any]:
         parts = self._clean_token(access_token).split(".")
@@ -234,11 +261,21 @@ class AccountService:
     def _pick_next_candidate_token(self, excluded_tokens: set[str] | None = None) -> str:
         with self._lock:
             tokens = self._list_available_candidate_tokens(excluded_tokens)
-            if not tokens:
-                raise RuntimeError("no available image quota")
-            access_token = tokens[self._index % len(tokens)]
-            self._index += 1
-            return access_token
+            if tokens:
+                access_token = tokens[self._index % len(tokens)]
+                self._index += 1
+                return access_token
+
+        tokens_to_refresh = self.list_tokens_due_for_refresh(excluded_tokens=excluded_tokens)
+        if tokens_to_refresh:
+            self.refresh_accounts(tokens_to_refresh)
+            with self._lock:
+                tokens = self._list_available_candidate_tokens(excluded_tokens)
+                if tokens:
+                    access_token = tokens[self._index % len(tokens)]
+                    self._index += 1
+                    return access_token
+        raise RuntimeError("no available image quota")
 
     def refresh_account_state(self, access_token: str) -> dict | None:
         token_ref = anonymize_token(access_token)
@@ -278,7 +315,26 @@ class AccountService:
 
     def has_available_account(self) -> bool:
         with self._lock:
+            if any(self._is_image_account_available(item) for item in self._accounts):
+                return True
+        tokens_to_refresh = self.list_tokens_due_for_refresh()
+        if not tokens_to_refresh:
+            return False
+        self.refresh_accounts(tokens_to_refresh)
+        with self._lock:
             return any(self._is_image_account_available(item) for item in self._accounts)
+
+    def list_tokens_due_for_refresh(self, excluded_tokens: set[str] | None = None) -> list[str]:
+        excluded = {self._clean_token(token) for token in (excluded_tokens or set()) if self._clean_token(token)}
+        now = datetime.now(timezone.utc)
+        with self._lock:
+            return [
+                token
+                for item in self._accounts
+                if self._should_refresh_due_account(item, now)
+                   and (token := self._clean_token(item.get("access_token")))
+                   and token not in excluded
+            ]
 
     def get_account(self, access_token: str) -> dict | None:
         access_token = self._clean_token(access_token)

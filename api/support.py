@@ -85,10 +85,13 @@ def start_limited_account_watcher(stop_event: Event) -> Thread:
     def worker() -> None:
         while not stop_event.is_set():
             try:
-                limited_tokens = account_service.list_limited_tokens()
-                if limited_tokens:
-                    print(f"[account-limited-watcher] checking {len(limited_tokens)} limited accounts")
-                    account_service.refresh_accounts(limited_tokens)
+                tokens_to_refresh = sorted(
+                    set(account_service.list_limited_tokens())
+                    | set(account_service.list_tokens_due_for_refresh())
+                )
+                if tokens_to_refresh:
+                    print(f"[account-limited-watcher] checking {len(tokens_to_refresh)} recoverable accounts")
+                    account_service.refresh_accounts(tokens_to_refresh)
             except Exception as exc:
                 print(f"[account-limited-watcher] fail {exc}")
             stop_event.wait(interval_seconds)

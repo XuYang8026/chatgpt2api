@@ -66,6 +66,92 @@ class AccountCapabilityTests(unittest.TestCase):
             self.assertEqual(updated["status"], "正常")
             self.assertTrue(updated["image_quota_unknown"])
 
+    def test_list_tokens_due_for_refresh_includes_abnormal_accounts_after_restore_at(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            service = AccountService(JSONStorageBackend(Path(tmp_dir) / "accounts.json"))
+            service.add_accounts(["token-1", "token-2"])
+            service.update_account(
+                "token-1",
+                {
+                    "status": "异常",
+                    "quota": 0,
+                    "restore_at": "2020-01-01T00:00:00+00:00",
+                },
+            )
+            service.update_account(
+                "token-2",
+                {
+                    "status": "异常",
+                    "quota": 0,
+                    "restore_at": "2999-01-01T00:00:00+00:00",
+                },
+            )
+
+            self.assertEqual(service.list_tokens_due_for_refresh(), ["token-1"])
+
+    def test_has_available_account_refreshes_due_accounts_before_returning_false(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            service = AccountService(JSONStorageBackend(Path(tmp_dir) / "accounts.json"))
+            service.add_accounts(["token-1"])
+            service.update_account(
+                "token-1",
+                {
+                    "status": "异常",
+                    "quota": 0,
+                    "restore_at": "2020-01-01T00:00:00+00:00",
+                },
+            )
+            refresh_calls: list[list[str]] = []
+
+            def fake_refresh_accounts(tokens: list[str]) -> dict:
+                refresh_calls.append(tokens)
+                service.update_account(
+                    "token-1",
+                    {
+                        "status": "正常",
+                        "quota": 25,
+                        "restore_at": "2999-01-01T00:00:00+00:00",
+                    },
+                )
+                return {"refreshed": 1, "errors": [], "items": service.list_accounts()}
+
+            service.refresh_accounts = fake_refresh_accounts  # type: ignore[method-assign]
+
+            self.assertTrue(service.has_available_account())
+            self.assertEqual(refresh_calls, [["token-1"]])
+
+    def test_get_available_access_token_refreshes_due_accounts_before_raising(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            service = AccountService(JSONStorageBackend(Path(tmp_dir) / "accounts.json"))
+            service.add_accounts(["token-1"])
+            service.update_account(
+                "token-1",
+                {
+                    "status": "异常",
+                    "quota": 0,
+                    "restore_at": "2020-01-01T00:00:00+00:00",
+                },
+            )
+            refresh_calls: list[list[str]] = []
+
+            def fake_refresh_accounts(tokens: list[str]) -> dict:
+                refresh_calls.append(tokens)
+                service.update_account(
+                    "token-1",
+                    {
+                        "status": "正常",
+                        "quota": 8,
+                        "restore_at": "2999-01-01T00:00:00+00:00",
+                    },
+                )
+                return {"refreshed": 1, "errors": [], "items": service.list_accounts()}
+
+            service.refresh_accounts = fake_refresh_accounts  # type: ignore[method-assign]
+            service.refresh_account_state = lambda token: service.get_account(token)  # type: ignore[method-assign]
+
+            self.assertEqual(service.get_available_access_token(), "token-1")
+            self.assertEqual(refresh_calls, [["token-1"]])
+
 
 class TokenLogTests(unittest.TestCase):
     def test_anonymize_token_hides_raw_value(self) -> None:
